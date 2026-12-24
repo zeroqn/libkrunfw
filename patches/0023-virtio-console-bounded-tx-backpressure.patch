@@ -1,0 +1,282 @@
+--- a/drivers/char/virtio_console.c
++++ b/drivers/char/virtio_console.c
+@@ -167,6 +167,8 @@
+ 
+ struct port_stats {
+ 	unsigned long bytes_sent, bytes_received, bytes_discarded;
++	unsigned long bytes_tx_dropped;
++	unsigned long tx_backpressure;
+ };
+ 
+ /* This struct holds the per-port data */
+@@ -608,12 +610,12 @@
+ 
+ static ssize_t __send_to_port(struct port *port, struct scatterlist *sg,
+ 			      int nents, size_t in_count,
+-			      struct port_buffer *buf, bool nonblock)
++			      struct port_buffer *buf)
+ {
+ 	struct virtqueue *out_vq;
++	ssize_t ret;
+ 	int err;
+ 	unsigned long flags;
+-	unsigned int len;
+ 	struct ports_device *portdev;
+ 
+ 	spin_lock_irqsave(&port->outvq_lock, flags);
+@@ -621,7 +623,7 @@
+ 	portdev = READ_ONCE(port->portdev);
+ 
+ 	if (!portdev) {
+-		in_count = 0;
++		ret = 0;
+ 		goto free_and_done;
+ 	}
+ 
+@@ -633,59 +635,46 @@
+ 	 * buffers can be added before remove_vqs() tears down the vq.
+ 	 * Pairs with smp_store_release() in virtcons_freeze/restore.
+ 	 */
+-	if (smp_load_acquire(&portdev->pm_freezing)) /* pairs with freeze/restore */
++	if (smp_load_acquire(&portdev->pm_freezing)) {
++		ret = in_count;
+ 		goto free_and_done;
++	}
+ 
+ 	out_vq = port->out_vq;
+ 
+ 	reclaim_consumed_buffers(port);
+ 
+ 	err = virtqueue_add_outbuf(out_vq, sg, nents, buf, GFP_ATOMIC);
+-
+-	/* Tell Host to go! */
+-	virtqueue_kick(out_vq);
+-
+ 	if (err) {
+-		in_count = 0;
++		if (err == -ENOSPC) {
++			/*
++			 * The guest-side ring is full.  Report a retryable
++			 * condition; never wait for the host while holding
++			 * outvq_lock with local interrupts disabled.
++			 */
++			port->outvq_full = true;
++			port->stats.tx_backpressure++;
++			ret = -EAGAIN;
++		} else {
++			ret = err;
++		}
+ 		goto free_and_done;
+ 	}
+ 
++	/* Tell Host to go! */
++	virtqueue_kick(out_vq);
++
+ 	if (out_vq->num_free == 0)
+ 		port->outvq_full = true;
+ 
+-	if (nonblock)
+-		goto done;
+-
+-	/*
+-	 * Wait till the host acknowledges it pushed out the data we
+-	 * sent.  This is done for data from the hvc_console; the tty
+-	 * operations are performed with spinlocks held so we can't
+-	 * sleep here.  An alternative would be to copy the data to a
+-	 * buffer and relax the spinning requirement.  The downside is
+-	 * we need to kmalloc a GFP_ATOMIC buffer each time the
+-	 * console driver writes something out.
+-	 *
+-	 * Spin until host returns the buffer.
+-	 * Capture the returned buf so we can free it.
+-	 * If broken, buf == NULL and buf stays in the vq;
+-	 * remove_vqs() will call virtqueue_detach_unused_buf() -> free_buf().
+-	 */
+-	while (!(buf = virtqueue_get_buf(out_vq, &len))
+-		&& !virtqueue_is_broken(out_vq))
+-		cpu_relax();
++	port->stats.bytes_sent += in_count;
++	ret = in_count;
+ 
+ free_and_done:
+ 	if (buf)
+ 		free_buf(buf, false);
+-done:
+ 	spin_unlock_irqrestore(&port->outvq_lock, flags);
+-
+-	port->stats.bytes_sent += in_count;
+-	/*
+-	 * We're expected to return the amount of data we wrote -- all
+-	 * of it
+-	 */
+-	return in_count;
++	return ret;
+ }
+ 
+ /*
+@@ -867,16 +856,8 @@
+ 		return -EFAULT;
+ 	}
+ 
+-	/*
+-	 * We now ask send_buf() to not spin for generic ports -- we
+-	 * can re-use the same code path that non-blocking file
+-	 * descriptors take for blocking file descriptors since the
+-	 * wait is already done and we're certain the write will go
+-	 * through to the host.
+-	 */
+-	nonblock = true;
+ 	sg_init_one(sg, buf->buf, count);
+-	return __send_to_port(port, sg, 1, count, buf, nonblock);
++	return __send_to_port(port, sg, 1, count, buf);
+ }
+ 
+ struct sg_list {
+@@ -981,7 +962,7 @@
+ 	pipe_unlock(pipe);
+ 
+ 	if (likely(ret > 0))
+-		ret = __send_to_port(port, buf->sg, sgl.n, sgl.len, buf, true);
++		ret = __send_to_port(port, buf->sg, sgl.n, sgl.len, buf);
+ 	else
+ 		free_buf(buf, true);
+ 
+@@ -1131,19 +1112,21 @@
+ };
+ 
+ /*
+- * The put_chars() callback is pretty straightforward.
+- *
+- * We turn the characters into a scatter-gather list, add it to the
+- * output queue and then kick the Host.  Then we sit here waiting for
+- * it to finish: inefficient in theory, but in practice
+- * implementations will do it immediately.
++ * The put_chars() callback is bounded.  It never waits for the host to
++ * return an output buffer while holding outvq_lock or with local
++ * interrupts disabled.  A full ring returns -EAGAIN so the hvc layer can
++ * retain the bytes in its bounded outbuf and retry from khvcd.  The kernel
++ * console path uses put_chars_console(), which drops and accounts for the
++ * bytes when the ring is full instead of spinning.
+  */
+-static ssize_t put_chars(u32 vtermno, const u8 *buf, size_t count)
++static ssize_t __put_chars(u32 vtermno, const u8 *buf, size_t count,
++			   bool console)
+ {
+ 	struct port *port;
+ 	struct scatterlist sg[1];
+ 	struct port_buffer *pbuf;
+ 	struct ports_device *portdev;
++	ssize_t ret;
+ 
+ 	port = find_port_by_vtermno(vtermno);
+ 	if (!port)
+@@ -1170,22 +1153,54 @@
+ 	 */
+ 	portdev = READ_ONCE(port->portdev);
+ 	if (!portdev ||
+-	    smp_load_acquire(&portdev->pm_freezing)) /* pairs with freeze/restore */
++	    smp_load_acquire(&portdev->pm_freezing)) {
++		if (console)
++			port->stats.bytes_tx_dropped += count;
+ 		return count;
++	}
+ 
+ 	pbuf = alloc_buf(portdev->vdev, count, 0, GFP_ATOMIC);
+-	if (!pbuf)
++	if (!pbuf) {
++		if (console) {
++			port->stats.bytes_tx_dropped += count;
++			return count;
++		}
+ 		return -ENOMEM;
++	}
+ 
+ 	memcpy(pbuf->buf, buf, count);
+ 	pbuf->len = count;
+ 	sg_init_one(sg, pbuf->buf, count);
+ 
+ 	/*
+-	 * Ownership of pbuf is transferred to __send_to_port().
+-	 * Do not touch or free pbuf after this call.
++	 * Ownership of pbuf is transferred to __send_to_port().  Do not
++	 * touch or free pbuf after this call.
++	 */
++	ret = __send_to_port(port, sg, 1, count, pbuf);
++	if (!console)
++		return ret;
++
++	/*
++	 * The kernel console cannot sleep or retain a retryable buffer.
++	 * Count the bytes that were not queued and consume them.
+ 	 */
+-	return __send_to_port(port, sg, 1, count, pbuf, false);
++	if (ret != count) {
++		if (ret > 0)
++			port->stats.bytes_tx_dropped += count - ret;
++		else
++			port->stats.bytes_tx_dropped += count;
++	}
++	return count;
++}
++
++static ssize_t put_chars(u32 vtermno, const u8 *buf, size_t count)
++{
++	return __put_chars(vtermno, buf, count, false);
++}
++
++static ssize_t put_chars_console(u32 vtermno, const u8 *buf, size_t count)
++{
++	return __put_chars(vtermno, buf, count, true);
+ }
+ 
+ /*
+@@ -1249,6 +1264,7 @@
+ static const struct hv_ops hv_ops = {
+ 	.get_chars = get_chars,
+ 	.put_chars = put_chars,
++	.put_chars_console = put_chars_console,
+ 	.notifier_add = notifier_add_vio,
+ 	.notifier_del = notifier_del_vio,
+ 	.notifier_hangup = notifier_del_vio,
+@@ -1333,6 +1349,8 @@
+ 	seq_printf(s, "bytes_sent: %lu\n", port->stats.bytes_sent);
+ 	seq_printf(s, "bytes_received: %lu\n", port->stats.bytes_received);
+ 	seq_printf(s, "bytes_discarded: %lu\n", port->stats.bytes_discarded);
++	seq_printf(s, "bytes_tx_dropped: %lu\n", port->stats.bytes_tx_dropped);
++	seq_printf(s, "tx_backpressure: %lu\n", port->stats.tx_backpressure);
+ 	seq_printf(s, "is_console: %s\n", str_yes_no(is_console_port(port)));
+ 	seq_printf(s, "console_vtermno: %u\n", port->cons.vtermno);
+ 
+--- a/drivers/tty/hvc/hvc_console.c
++++ b/drivers/tty/hvc/hvc_console.c
+@@ -174,7 +174,12 @@
+ 				--count;
+ 			}
+ 		} else {
+-			r = cons_ops[index]->put_chars(vtermnos[index], c, i);
++			if (cons_ops[index]->put_chars_console)
++				r = cons_ops[index]->put_chars_console(
++					vtermnos[index], c, i);
++			else
++				r = cons_ops[index]->put_chars(vtermnos[index],
++							       c, i);
+ 			if (r <= 0) {
+ 				/* throw away characters on error
+ 				 * but spin in case of -EAGAIN */
+--- a/drivers/tty/hvc/hvc_console.h
++++ b/drivers/tty/hvc/hvc_console.h
+@@ -67,6 +67,14 @@
+ 
+ 	/* Callbacks to handle tty ports */
+ 	void (*dtr_rts)(struct hvc_struct *hp, bool active);
++
++	/*
++	 * Optional bounded console write callback.  It must consume count
++	 * bytes (writing or dropping with accounting) and must not return
++	 * -EAGAIN.
++	 */
++	ssize_t (*put_chars_console)(uint32_t vtermno, const u8 *buf,
++				     size_t count);
+ };
+ 
+ /* Register a vterm and a slot index for use as a console (console_init) */
