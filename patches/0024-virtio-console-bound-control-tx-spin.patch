@@ -1,0 +1,84 @@
+--- a/drivers/char/virtio_console.c
++++ b/drivers/char/virtio_console.c
+@@ -15,6 +15,7 @@
+ #include <linux/pagemap.h>
+ #include <linux/idr.h>
+ #include <linux/init.h>
++#include <linux/jiffies.h>
+ #include <linux/list.h>
+ #include <linux/poll.h>
+ #include <linux/sched.h>
+@@ -31,6 +32,7 @@
+ 
+ #define is_rproc_enabled IS_ENABLED(CONFIG_REMOTEPROC)
+ #define VIRTCONS_MAX_PORTS 0x8000
++#define CONSOLE_CONTROL_TX_TIMEOUT_MS 50
+ 
+ /*
+  * This is a global struct for storing common data for all the devices
+@@ -148,9 +150,12 @@
+ 
+ 	/*
+ 	 * A control packet buffer for guest->host requests, protected
+-	 * by c_ovq_lock.
++	 * by c_ovq_lock.  c_ovq_in_flight records that the previous packet
++	 * was not returned before the bounded wait expired; the next send
++	 * reclaims it before reusing cpkt.
+ 	 */
+ 	struct virtio_console_control cpkt;
++	bool c_ovq_in_flight;
+ 
+ 	/* Array of per-port IO virtqueues */
+ 	struct virtqueue **in_vqs, **out_vqs;
+@@ -555,6 +560,7 @@
+ 	struct scatterlist sg[1];
+ 	struct virtqueue *vq;
+ 	unsigned int len;
++	unsigned long deadline;
+ 
+ 	if (!use_multiport(portdev))
+ 		return 0;
+@@ -563,6 +569,14 @@
+ 
+ 	spin_lock(&portdev->c_ovq_lock);
+ 
++	if (portdev->c_ovq_in_flight) {
++		if (!virtqueue_is_broken(vq) && !virtqueue_get_buf(vq, &len)) {
++			spin_unlock(&portdev->c_ovq_lock);
++			return 0;
++		}
++		portdev->c_ovq_in_flight = false;
++	}
++
+ 	portdev->cpkt.id = cpu_to_virtio32(portdev->vdev, port_id);
+ 	portdev->cpkt.event = cpu_to_virtio16(portdev->vdev, event);
+ 	portdev->cpkt.value = cpu_to_virtio16(portdev->vdev, value);
+@@ -571,9 +585,19 @@
+ 
+ 	if (virtqueue_add_outbuf(vq, sg, 1, &portdev->cpkt, GFP_ATOMIC) == 0) {
+ 		virtqueue_kick(vq);
++		deadline = jiffies +
++			msecs_to_jiffies(CONSOLE_CONTROL_TX_TIMEOUT_MS);
+ 		while (!virtqueue_get_buf(vq, &len)
+-			&& !virtqueue_is_broken(vq))
++		       && !virtqueue_is_broken(vq)) {
++			if (time_after(jiffies, deadline)) {
++				portdev->c_ovq_in_flight = true;
++				dev_warn_ratelimited(&portdev->vdev->dev,
++					"virtio-console: control queue stalled, dropping event %u for port %u\n",
++					event, port_id);
++				break;
++			}
+ 			cpu_relax();
++		}
+ 	}
+ 
+ 	spin_unlock(&portdev->c_ovq_lock);
+@@ -2069,6 +2093,7 @@
+ 	portdev->vdev = vdev;
+ 	vdev->priv = portdev;
+ 	portdev->pm_freezing = false;
++	portdev->c_ovq_in_flight = false;
+ 
+ 	portdev->chr_major = register_chrdev(0, "virtio-portsdev",
+ 					     &portdev_fops);
