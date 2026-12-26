@@ -73,7 +73,7 @@
  		in_count = 0;
  		goto free_and_done;
  	}
-@@ -653,39 +681,35 @@
+@@ -653,39 +681,42 @@
  	if (out_vq->num_free == 0)
  		port->outvq_full = true;
  
@@ -97,6 +97,13 @@
 +		while (!(buf = virtqueue_get_buf(out_vq, &len))
 +			&& !virtqueue_is_broken(out_vq))
 +			cpu_relax();
++	} else {
++		/*
++		 * Ownership of the buffer is now with the virtqueue.
++		 * The host returns it through the used ring; the caller
++		 * must not free it here.
++		 */
++		buf = NULL;
 +	}
  
 -	/*
